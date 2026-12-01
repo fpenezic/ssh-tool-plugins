@@ -14,6 +14,9 @@ import (
 // dynamic folder, so it is the list a user can connect to, not only the
 // peers with an open WireGuard session right now.
 type peer struct {
+	// ID is the peer's WireGuard public key: stable across a rename
+	// (which changes the FQDN), new only when the peer registers again.
+	ID        string `json:"id,omitempty"`
 	Name      string `json:"name"`
 	FQDN      string `json:"fqdn,omitempty"`
 	IP        string `json:"ip,omitempty"`
@@ -38,6 +41,14 @@ type connState struct {
 	Connected      bool
 }
 
+// peersComplete reports whether the map carries the peer list: an update
+// with no remote peers and RemotePeersIsEmpty unset left the list out
+// (protobuf cannot tell an omitted list from an empty one, hence the flag),
+// and reporting it as empty would drop every peer from the app's folder.
+func peersComplete(nm *mgmProto.NetworkMap) bool {
+	return nm != nil && (len(nm.GetRemotePeers()) > 0 || len(nm.GetOfflinePeers()) > 0 || nm.GetRemotePeersIsEmpty())
+}
+
 // peersOf builds the peers list from the network map (online and
 // offline peers) and the engine's per-peer status. Sorted by name, so
 // an unchanged network gives the same JSON.
@@ -51,7 +62,7 @@ func peersOf(nm *mgmProto.NetworkMap, status map[string]connState) []peer {
 			if rp == nil {
 				continue
 			}
-			p := peer{FQDN: strings.TrimSuffix(rp.GetFqdn(), "."), Online: online, Version: rp.GetAgentVersion()}
+			p := peer{ID: rp.GetWgPubKey(), FQDN: strings.TrimSuffix(rp.GetFqdn(), "."), Online: online, Version: rp.GetAgentVersion()}
 			for _, a := range rp.GetAllowedIps() {
 				ip, _, err := net.ParseCIDR(a)
 				if err != nil {
