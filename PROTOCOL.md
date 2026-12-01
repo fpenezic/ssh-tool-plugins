@@ -46,6 +46,11 @@ Heartbeat, about every 15 s. Fields are optional per plugin.
 Tunnel details for the app's Details view; sent at start and whenever they change (openconnect, openvpn, checkpoint, netbird). The app also remembers `routes`, `search_domains` (the DNS search domains) and `split_dns` (domains resolved through the tunnel), and its app proxy routes names in those domains through the tunnel. A report with a `routes` field, an empty list included, is taken as the whole description (routes and domain lists it does not carry are cleared); one without the field changes only what it carries. The NetBird helper always sends the field. NetBird reports the peer's NetBird domain and its nameserver groups' match domains (search domains for the groups with search on).
 
 ```json
+{"event":"peers","list":[{"name":"web","fqdn":"web.nb.example.com","ip":"100.90.1.7","ipv6":"fd00::7","online":true,"connected":true,"ssh":true,"ssh_host_key":"ssh-ed25519 AAAA...","version":"0.84.0"}]}
+```
+The peers this one may reach, for the app's peers folder (netbird); sent at start and whenever the list changes, always the whole list (`list`, not `peers`: the status event uses that name for a count). `online` means the management server lists the peer as online, `connected` that a tunnel to it is open now. `ssh` is set when the peer runs the NetBird SSH server, with its host key in `ssh_host_key`. Optional fields may be missing.
+
+```json
 {"event":"auth","id":"1","banner":"..","message":"..","error":"..",
  "fields":[{"key":"main:username:1","name":"username","label":"Username:","kind":"text","value":"","options":[]}]}
 ```
