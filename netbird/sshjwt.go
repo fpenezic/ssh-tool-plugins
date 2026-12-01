@@ -123,13 +123,19 @@ func (s *sshTokens) obtain(ctx context.Context, client *embed.Client) (string, e
 		s.mu.Unlock()
 	}
 	if refresh != "" {
-		if tr, err := tokenRequest(ctx, provider, url.Values{
+		tr, err := tokenRequest(ctx, provider, url.Values{
 			"grant_type":    {"refresh_token"},
 			"refresh_token": {refresh},
-		}); err == nil {
+		})
+		if err == nil {
 			if jwt, err := s.take(tr); err == nil {
 				return jwt, nil
 			}
+		} else if !refreshRejected(err) {
+			// The identity provider is unreachable or failing: a browser
+			// login would fail the same way. Keep the refresh token for
+			// the next try.
+			return "", fmt.Errorf("renew the NetBird SSH login: %w", err)
 		}
 		s.mu.Lock()
 		s.refresh = "" // expired or revoked: log in again
@@ -221,6 +227,39 @@ func pkceProvider(ctx context.Context, client *embed.Client) (*mgmProto.Provider
 	return p, nil
 }
 
+// tokenError is an error answer from the token endpoint.
+type tokenError struct {
+	Status int    // HTTP status
+	Code   string // OAuth error code, "" when the body had none
+	Desc   string
+}
+
+func (e *tokenError) Error() string {
+	switch {
+	case e.Code != "" && e.Desc != "":
+		return fmt.Sprintf("token endpoint: %s (%s)", e.Code, e.Desc)
+	case e.Code != "":
+		return "token endpoint: " + e.Code
+	default:
+		return fmt.Sprintf("token endpoint: HTTP %d", e.Status)
+	}
+}
+
+// refreshRejected reports whether a refresh failed because the identity
+// provider refused the refresh token itself (RFC 6749 5.2), as opposed to
+// a network error or a server failure worth retrying later.
+func refreshRejected(err error) bool {
+	var te *tokenError
+	if !errors.As(err, &te) {
+		return false
+	}
+	switch te.Code {
+	case "invalid_grant", "invalid_client", "unauthorized_client", "invalid_request", "invalid_scope":
+		return true
+	}
+	return te.Status == http.StatusBadRequest || te.Status == http.StatusUnauthorized
+}
+
 type tokenResponse struct {
 	AccessToken  string `json:"access_token"`
 	IDToken      string `json:"id_token"`
@@ -251,16 +290,13 @@ func tokenRequest(ctx context.Context, p *mgmProto.ProviderConfig, form url.Valu
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	var tr tokenResponse
 	if err := json.Unmarshal(body, &tr); err != nil {
+		if resp.StatusCode != http.StatusOK {
+			return nil, &tokenError{Status: resp.StatusCode}
+		}
 		return nil, fmt.Errorf("token endpoint: HTTP %d, unreadable answer", resp.StatusCode)
 	}
-	if tr.Error != "" {
-		if tr.ErrorDesc != "" {
-			return nil, fmt.Errorf("token endpoint: %s (%s)", tr.Error, tr.ErrorDesc)
-		}
-		return nil, fmt.Errorf("token endpoint: %s", tr.Error)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("token endpoint: HTTP %d", resp.StatusCode)
+	if tr.Error != "" || resp.StatusCode != http.StatusOK {
+		return nil, &tokenError{Status: resp.StatusCode, Code: tr.Error, Desc: tr.ErrorDesc}
 	}
 	return &tr, nil
 }
@@ -311,6 +347,12 @@ func pkceLogin(ctx context.Context, p *mgmProto.ProviderConfig, open func(string
 	if err != nil {
 		return nil, err
 	}
+	return pkceLoginOn(ctx, p, open, ln, redirect)
+}
+
+// pkceLoginOn is pkceLogin on a bound callback listener (closed when it
+// returns) and its redirect URL.
+func pkceLoginOn(ctx context.Context, p *mgmProto.ProviderConfig, open func(string), ln net.Listener, redirect string) (*tokenResponse, error) {
 	verifier := randomString(48)
 	sum := sha256.Sum256([]byte(verifier))
 	state := randomString(24)
