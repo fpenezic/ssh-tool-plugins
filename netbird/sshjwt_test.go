@@ -142,3 +142,23 @@ func TestTransientRefreshKeepsToken(t *testing.T) {
 		t.Fatal("a transient failure must keep the refresh token")
 	}
 }
+
+// A refresh accepted without an ID token keeps the refresh token.
+func TestRefreshWithoutIDTokenKeepsToken(t *testing.T) {
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"access_token":"at","refresh_token":""}`))
+	}))
+	defer idp.Close()
+	s := sshTokens{
+		provider: &mgmProto.ProviderConfig{ClientID: "cid", TokenEndpoint: idp.URL, AuthorizationEndpoint: idp.URL, UseIDToken: true, RedirectURLs: []string{"https://example.com/only-remote"}},
+		refresh:  "rt",
+	}
+	// The browser login cannot start (no loopback redirect): the error
+	// comes from there, after the refresh, and the token must survive it.
+	if _, err := s.obtain(context.Background(), nil); err == nil {
+		t.Fatal("obtain should fail without a loopback redirect")
+	}
+	if s.refresh != "rt" {
+		t.Fatal("an accepted refresh without an ID token must keep the refresh token")
+	}
+}

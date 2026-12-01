@@ -127,19 +127,24 @@ func (s *sshTokens) obtain(ctx context.Context, client *embed.Client) (string, e
 			"grant_type":    {"refresh_token"},
 			"refresh_token": {refresh},
 		})
-		if err == nil {
+		switch {
+		case err == nil:
 			if jwt, err := s.take(tr); err == nil {
 				return jwt, nil
 			}
-		} else if !refreshRejected(err) {
+			// Accepted, but no usable token in the answer (OIDC lets a
+			// refresh leave out the ID token): the refresh token is still
+			// good, so it stays; this time the browser login provides one.
+		case !refreshRejected(err):
 			// The identity provider is unreachable or failing: a browser
 			// login would fail the same way. Keep the refresh token for
 			// the next try.
 			return "", fmt.Errorf("renew the NetBird SSH login: %w", err)
+		default:
+			s.mu.Lock()
+			s.refresh = "" // expired or revoked: log in again
+			s.mu.Unlock()
 		}
-		s.mu.Lock()
-		s.refresh = "" // expired or revoked: log in again
-		s.mu.Unlock()
 	}
 	tr, err := pkceLogin(ctx, provider, openURL)
 	if err != nil {
