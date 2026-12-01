@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -41,6 +43,13 @@ func TestJWTIssuedAt(t *testing.T) {
 // checks the verifier is sent.
 func TestPKCELogin(t *testing.T) {
 	jwt := fakeJWT(time.Now().Unix())
+	// A callback listener of the test's own on a free port.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb := "http://" + ln.Addr().String() + "/"
+	redirect := "http://localhost:" + strconv.Itoa(ln.Addr().(*net.TCPAddr).Port) + "/"
 	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		if r.Form.Get("grant_type") != "authorization_code" || r.Form.Get("code") != "c0de" || r.Form.Get("code_verifier") == "" || r.Form.Get("client_id") != "cid" {
@@ -55,7 +64,7 @@ func TestPKCELogin(t *testing.T) {
 		ClientID:              "cid",
 		AuthorizationEndpoint: idp.URL + "/authorize",
 		TokenEndpoint:         idp.URL + "/token",
-		RedirectURLs:          []string{"https://example.com/cb", "http://localhost:53917/"},
+		RedirectURLs:          []string{"https://example.com/cb", redirect},
 		Scope:                 "openid",
 		UseIDToken:            true,
 	}
@@ -66,23 +75,23 @@ func TestPKCELogin(t *testing.T) {
 			return
 		}
 		q := u.Query()
-		if q.Get("code_challenge_method") != "S256" || q.Get("redirect_uri") != "http://localhost:53917/" {
+		if q.Get("code_challenge_method") != "S256" || q.Get("redirect_uri") != redirect {
 			t.Errorf("auth URL = %s", auth)
 		}
 		go func() {
 			// Stray callbacks with the wrong state are ignored, an error
 			// response among them.
 			for _, stray := range []string{"?state=bogus&code=x", "?error=access_denied", "?state=bogus&error=access_denied"} {
-				if resp, err := http.Get("http://127.0.0.1:53917/" + stray); err == nil {
+				if resp, err := http.Get(cb + stray); err == nil {
 					resp.Body.Close()
 				}
 			}
-			if resp, err := http.Get("http://127.0.0.1:53917/?state=" + url.QueryEscape(q.Get("state")) + "&code=c0de"); err == nil {
+			if resp, err := http.Get(cb + "?state=" + url.QueryEscape(q.Get("state")) + "&code=c0de"); err == nil {
 				resp.Body.Close()
 			}
 		}()
 	}
-	tr, err := pkceLogin(context.Background(), p, browser)
+	tr, err := pkceLoginOn(context.Background(), p, browser, ln, redirect)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,5 +103,42 @@ func TestPKCELogin(t *testing.T) {
 	// A young token is reused without asking anyone.
 	if got, err := s.token(context.Background(), nil); err != nil || got != jwt {
 		t.Fatalf("reuse: %q %v", got, err)
+	}
+}
+
+func TestRefreshRejected(t *testing.T) {
+	cases := []struct {
+		err  error
+		want bool
+	}{
+		{&tokenError{Status: 400, Code: "invalid_grant"}, true},
+		{&tokenError{Status: 401}, true},
+		{&tokenError{Status: 503}, false},
+		{&tokenError{Status: 500, Code: "server_error"}, false},
+		{context.DeadlineExceeded, false},
+	}
+	for _, c := range cases {
+		if got := refreshRejected(c.err); got != c.want {
+			t.Errorf("%v: got %v", c.err, got)
+		}
+	}
+}
+
+// A refresh that fails for a transient reason keeps the refresh token and
+// does not start a browser login.
+func TestTransientRefreshKeepsToken(t *testing.T) {
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer idp.Close()
+	s := sshTokens{
+		provider: &mgmProto.ProviderConfig{ClientID: "cid", TokenEndpoint: idp.URL, AuthorizationEndpoint: idp.URL, RedirectURLs: []string{"http://localhost:1/"}},
+		refresh:  "rt",
+	}
+	if _, err := s.obtain(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "renew") {
+		t.Fatalf("obtain = %v", err)
+	}
+	if s.refresh != "rt" {
+		t.Fatal("a transient failure must keep the refresh token")
 	}
 }
