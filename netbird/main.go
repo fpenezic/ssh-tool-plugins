@@ -14,6 +14,7 @@
 //	{"event":"ready","socks":"127.0.0.1:PORT","protocol":1}  peer up, proxy listening
 //	{"event":"status","peers":N}                 every 15s
 //	{"event":"info","info":{...}}                addresses, routes, DNS domains (dns.go); at start and on change
+//	{"event":"peers","list":[...]}               the network map's peers (peers.go); at start and on change
 //	{"event":"error","error":"..."}              fatal startup problem
 //
 // The setup key arrives via the SSHTOOL_NB_SETUP_KEY environment
@@ -152,13 +153,27 @@ func main() {
 
 	// The tunnel's addresses, routes and DNS domains, from the latest
 	// network map: sent now and whenever they change.
-	lastInfo := ""
-	sendInfo := func() {
+	// The peers it lists go out the same way, for the app's NetBird
+	// peers folder. Returns the connected peer count for the heartbeat.
+	lastInfo, lastPeers := "", ""
+	sendInfo := func() int {
+		status := map[string]connState{}
+		connected := 0
+		if st, err := client.Status(); err == nil {
+			for _, p := range st.Peers {
+				c := p.ConnStatus.String() == "Connected"
+				if c {
+					connected++
+				}
+				status[p.PubKey] = connState{IP: p.IP, IPv6: p.IPv6, FQDN: p.FQDN, Connected: c}
+			}
+		}
 		sr, err := client.GetLatestSyncResponse()
 		if err != nil || sr == nil {
-			return
+			return connected
 		}
-		info, groups := tunnelInfo(sr.GetPeerConfig(), networkMapOf(client, sr))
+		nm := networkMapOf(client, sr)
+		info, groups := tunnelInfo(sr.GetPeerConfig(), nm)
 		overlayDNS.Lock()
 		overlayDNS.groups = groups
 		overlayDNS.Unlock()
@@ -166,6 +181,14 @@ func main() {
 			lastInfo = j
 			emit(map[string]any{"event": "info", "info": info})
 		}
+		if nm != nil {
+			peers := peersOf(nm, status)
+			if j := peersJSON(peers); j != lastPeers {
+				lastPeers = j
+				emit(map[string]any{"event": "peers", "list": peers})
+			}
+		}
+		return connected
 	}
 	sendInfo()
 
@@ -174,16 +197,7 @@ func main() {
 		t := time.NewTicker(15 * time.Second)
 		defer t.Stop()
 		for range t.C {
-			sendInfo()
-			peers := 0
-			if st, err := client.Status(); err == nil {
-				for _, p := range st.Peers {
-					if p.ConnStatus.String() == "Connected" {
-						peers++
-					}
-				}
-			}
-			emit(map[string]any{"event": "status", "peers": peers})
+			emit(map[string]any{"event": "status", "peers": sendInfo()})
 		}
 	}()
 
