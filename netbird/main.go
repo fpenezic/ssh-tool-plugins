@@ -16,6 +16,12 @@
 //	{"event":"info","info":{...}}                addresses, routes, DNS domains (dns.go); at start and on change
 //	{"event":"peers","list":[...]}               the network map's peers (peers.go); at start and on change
 //	{"event":"error","error":"..."}              fatal startup problem
+//	{"event":"open_url","url":"..."}             NetBird SSH login page (sshjwt.go)
+//	{"event":"ssh_token","id":"..","token":".."} answer to the ssh_token command (or "error")
+//
+// Commands (JSON lines on stdin):
+//
+//	{"cmd":"ssh_token","id":".."}                a JWT for NetBird SSH (sshjwt.go)
 //
 // The setup key arrives via the SSHTOOL_NB_SETUP_KEY environment
 // variable, never argv (argv is world-readable in the process list).
@@ -25,16 +31,17 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/netbirdio/netbird/client/embed"
@@ -43,9 +50,16 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
+// emitMu keeps events whole: they are written from several goroutines
+// (heartbeat, ssh_token), and a line longer than the pipe's atomic write
+// size could otherwise interleave with another.
+var emitMu sync.Mutex
+
 func emit(v any) {
 	b, _ := json.Marshal(v)
-	fmt.Println(string(b))
+	emitMu.Lock()
+	defer emitMu.Unlock()
+	_, _ = os.Stdout.Write(append(b, '\n'))
 }
 
 func fatal(format string, args ...any) {
@@ -201,10 +215,24 @@ func main() {
 		}
 	}()
 
-	// Parent closes our stdin (or dies, which closes it too) ->
-	// graceful shutdown. This is the only shutdown path besides
-	// signals, and it works identically on Windows and Unix.
-	_, _ = io.Copy(io.Discard, os.Stdin)
+	// Commands arrive as JSON lines on stdin (ssh_token). The parent
+	// closes stdin (or dies, which closes it too) -> graceful shutdown.
+	// This is the only shutdown path besides signals, and it works
+	// identically on Windows and Unix.
+	sc := bufio.NewScanner(os.Stdin)
+	for sc.Scan() {
+		var c struct {
+			Cmd string `json:"cmd"`
+			ID  string `json:"id"`
+		}
+		if json.Unmarshal(sc.Bytes(), &c) != nil {
+			continue
+		}
+		switch c.Cmd {
+		case "ssh_token":
+			go handleSSHToken(client, c.ID)
+		}
+	}
 
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer stopCancel()

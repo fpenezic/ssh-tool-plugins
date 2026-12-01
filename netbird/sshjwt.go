@@ -1,0 +1,346 @@
+package main
+
+// NetBird SSH JWT login for the app (the ssh_token command).
+//
+// A NetBird SSH server without --disable-ssh-auth takes a JWT from the
+// account's IdP as the SSH password, and refuses one issued more than
+// maxTokenAge (10 minutes by default) ago. NetBird's own client gets it
+// with the daemon's OAuth flow, which lives in an internal package; this
+// is the same PKCE flow written out: the flow's settings (client id,
+// endpoints, redirect URLs) come from management, asked with this peer's
+// key, the login page opens in the user's browser (open_url event), and
+// the code comes back to a loopback listener on one of the redirect URLs.
+//
+// The tokens stay in memory. A later request reuses a token still young
+// enough, else uses the refresh token for a fresh one (no browser), else
+// runs the login again.
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/netbirdio/netbird/client/embed"
+	mgmclient "github.com/netbirdio/netbird/shared/management/client"
+	mgmProto "github.com/netbirdio/netbird/shared/management/proto"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
+)
+
+// sshTokenReuse is how old a cached token may be and still be handed out:
+// well inside the server's default 10 minute limit, with room for the
+// connect that uses it.
+const sshTokenReuse = 5 * time.Minute
+
+// sshLoginTimeout bounds one browser login.
+const sshLoginTimeout = 5 * time.Minute
+
+type sshTokens struct {
+	mu       sync.Mutex
+	provider *mgmProto.ProviderConfig
+	jwt      string
+	issued   time.Time
+	refresh  string
+}
+
+var sshJWT sshTokens
+
+// token returns a JWT for NetBird SSH, logging in when it must.
+func (s *sshTokens) token(ctx context.Context, client *embed.Client) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.jwt != "" && time.Since(s.issued) < sshTokenReuse {
+		return s.jwt, nil
+	}
+	if s.provider == nil {
+		p, err := pkceProvider(ctx, client)
+		if err != nil {
+			return "", err
+		}
+		s.provider = p
+	}
+	if s.refresh != "" {
+		tr, err := tokenRequest(ctx, s.provider, url.Values{
+			"grant_type":    {"refresh_token"},
+			"refresh_token": {s.refresh},
+		})
+		if err == nil {
+			if err := s.take(tr); err == nil {
+				return s.jwt, nil
+			}
+		}
+		s.refresh = "" // expired or revoked: log in again
+	}
+	tr, err := pkceLogin(ctx, s.provider, openURL)
+	if err != nil {
+		return "", err
+	}
+	if err := s.take(tr); err != nil {
+		return "", err
+	}
+	return s.jwt, nil
+}
+
+// take stores a token response: the ID token when the provider says so
+// (NetBird's UseIDToken), else the access token.
+func (s *sshTokens) take(tr *tokenResponse) error {
+	jwt := tr.AccessToken
+	if s.provider.GetUseIDToken() {
+		jwt = tr.IDToken
+	}
+	if jwt == "" {
+		return errors.New("the identity provider returned no usable token")
+	}
+	s.jwt = jwt
+	s.issued = jwtIssuedAt(jwt)
+	if tr.RefreshToken != "" {
+		s.refresh = tr.RefreshToken
+	}
+	return nil
+}
+
+// jwtIssuedAt is the token's iat (what the SSH server measures the age
+// from), or now when it cannot be read.
+func jwtIssuedAt(jwt string) time.Time {
+	parts := strings.Split(jwt, ".")
+	if len(parts) == 3 {
+		if b, err := base64.RawURLEncoding.DecodeString(parts[1]); err == nil {
+			var c struct {
+				Iat float64 `json:"iat"`
+			}
+			if json.Unmarshal(b, &c) == nil && c.Iat > 0 {
+				return time.Unix(int64(c.Iat), 0)
+			}
+		}
+	}
+	return time.Now()
+}
+
+// pkceProvider asks management for the account's PKCE flow settings.
+func pkceProvider(ctx context.Context, client *embed.Client) (*mgmProto.ProviderConfig, error) {
+	cfg, err := client.GetConfig()
+	if err != nil {
+		return nil, fmt.Errorf("netbird config: %w", err)
+	}
+	key, err := wgtypes.ParseKey(cfg.PrivateKey)
+	if err != nil {
+		return nil, fmt.Errorf("peer key: %w", err)
+	}
+	if cfg.ManagementURL == nil {
+		return nil, errors.New("no management URL")
+	}
+	mctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	mc, err := mgmclient.NewClient(mctx, cfg.ManagementURL.Host, key, cfg.ManagementURL.Scheme == "https", cfg.ManagementAuthKeyOption())
+	if err != nil {
+		return nil, fmt.Errorf("management: %w", err)
+	}
+	defer mc.Close()
+	flow, err := mc.GetPKCEAuthorizationFlow(false)
+	if err != nil {
+		return nil, fmt.Errorf("NetBird SSH login is not available on this management server (no PKCE flow): %w", err)
+	}
+	p := flow.GetProviderConfig()
+	if p == nil || p.GetClientID() == "" || p.GetAuthorizationEndpoint() == "" || p.GetTokenEndpoint() == "" || len(p.GetRedirectURLs()) == 0 {
+		return nil, errors.New("the management server sent an incomplete PKCE login configuration")
+	}
+	return p, nil
+}
+
+type tokenResponse struct {
+	AccessToken  string `json:"access_token"`
+	IDToken      string `json:"id_token"`
+	RefreshToken string `json:"refresh_token"`
+	Error        string `json:"error"`
+	ErrorDesc    string `json:"error_description"`
+}
+
+// tokenRequest posts to the provider's token endpoint.
+func tokenRequest(ctx context.Context, p *mgmProto.ProviderConfig, form url.Values) (*tokenResponse, error) {
+	form.Set("client_id", p.GetClientID())
+	if p.GetClientSecret() != "" {
+		form.Set("client_secret", p.GetClientSecret())
+	}
+	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(rctx, http.MethodPost, p.GetTokenEndpoint(), strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("token endpoint: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var tr tokenResponse
+	if err := json.Unmarshal(body, &tr); err != nil {
+		return nil, fmt.Errorf("token endpoint: HTTP %d, unreadable answer", resp.StatusCode)
+	}
+	if tr.Error != "" {
+		if tr.ErrorDesc != "" {
+			return nil, fmt.Errorf("token endpoint: %s (%s)", tr.Error, tr.ErrorDesc)
+		}
+		return nil, fmt.Errorf("token endpoint: %s", tr.Error)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("token endpoint: HTTP %d", resp.StatusCode)
+	}
+	return &tr, nil
+}
+
+func randomString(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// callbackListener binds the loopback port of the first redirect URL it
+// can: the IdP only sends the code back to a registered one.
+func callbackListener(redirects []string) (net.Listener, string, error) {
+	var lastErr error
+	for _, r := range redirects {
+		u, err := url.Parse(r)
+		if err != nil || u.Port() == "" {
+			continue
+		}
+		host := u.Hostname()
+		if host != "localhost" && host != "127.0.0.1" && host != "::1" {
+			continue // only a loopback redirect can reach this process
+		}
+		addr := "127.0.0.1"
+		if host == "::1" {
+			addr = "::1"
+		}
+		ln, err := net.Listen("tcp", net.JoinHostPort(addr, u.Port()))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		return ln, r, nil
+	}
+	if lastErr != nil {
+		return nil, "", fmt.Errorf("no free login callback port (%v)", lastErr)
+	}
+	return nil, "", errors.New("the PKCE login has no loopback redirect URL")
+}
+
+// openURL hands a login page to the app (open_url event).
+func openURL(u string) { emit(map[string]any{"event": "open_url", "url": u}) }
+
+// pkceLogin runs the browser login (open shows the page) and exchanges the
+// code.
+func pkceLogin(ctx context.Context, p *mgmProto.ProviderConfig, open func(string)) (*tokenResponse, error) {
+	ln, redirect, err := callbackListener(p.GetRedirectURLs())
+	if err != nil {
+		return nil, err
+	}
+	verifier := randomString(48)
+	sum := sha256.Sum256([]byte(verifier))
+	state := randomString(24)
+
+	q := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {p.GetClientID()},
+		"redirect_uri":          {redirect},
+		"scope":                 {p.GetScope()},
+		"state":                 {state},
+		"code_challenge":        {base64.RawURLEncoding.EncodeToString(sum[:])},
+		"code_challenge_method": {"S256"},
+	}
+	if p.GetAudience() != "" {
+		q.Set("audience", p.GetAudience())
+	}
+	authURL := p.GetAuthorizationEndpoint()
+	if strings.Contains(authURL, "?") {
+		authURL += "&" + q.Encode()
+	} else {
+		authURL += "?" + q.Encode()
+	}
+
+	type result struct {
+		code string
+		err  error
+	}
+	done := make(chan result, 1)
+	srv := &http.Server{
+		ReadHeaderTimeout: 10 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			qs := r.URL.Query()
+			var res result
+			switch {
+			case qs.Get("error") != "":
+				res.err = fmt.Errorf("login refused: %s %s", qs.Get("error"), qs.Get("error_description"))
+			case subtle.ConstantTimeCompare([]byte(qs.Get("state")), []byte(state)) != 1:
+				http.Error(w, "unexpected login callback", http.StatusBadRequest)
+				return // not ours: keep waiting
+			case qs.Get("code") == "":
+				res.err = errors.New("login callback without a code")
+			default:
+				res.code = qs.Get("code")
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			if res.err != nil {
+				_, _ = io.WriteString(w, "<html><body><p>NetBird SSH login failed. You can close this tab.</p></body></html>")
+			} else {
+				_, _ = io.WriteString(w, "<html><body><p>NetBird SSH login done. You can close this tab and return to ssh-tool.</p></body></html>")
+			}
+			select {
+			case done <- res:
+			default:
+			}
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() {
+		sctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(sctx)
+	}()
+
+	open(authURL)
+
+	wctx, cancel := context.WithTimeout(ctx, sshLoginTimeout)
+	defer cancel()
+	var res result
+	select {
+	case <-wctx.Done():
+		return nil, errors.New("NetBird SSH login timed out (no answer from the browser)")
+	case res = <-done:
+	}
+	if res.err != nil {
+		return nil, res.err
+	}
+	return tokenRequest(ctx, p, url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {res.code},
+		"redirect_uri":  {redirect},
+		"code_verifier": {verifier},
+	})
+}
+
+// handleSSHToken answers one ssh_token command. Never fatal: an error goes
+// back in the event, the tunnel stays up.
+func handleSSHToken(client *embed.Client, id string) {
+	tok, err := sshJWT.token(context.Background(), client)
+	ev := map[string]any{"event": "ssh_token", "id": id}
+	if err != nil {
+		ev["error"] = err.Error()
+	} else {
+		ev["token"] = tok
+	}
+	emit(ev)
+}

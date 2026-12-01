@@ -84,7 +84,14 @@ other error, a rejected login above all, is not retried elsewhere.
 {"event":"open_url","url":"https://.."}
 ```
 A login page for the user's browser (openvpn: the server holds the login
-open until it is done there). Only http(s).
+open until it is done there; netbird: the NetBird SSH login an `ssh_token`
+command started). Only http(s).
+
+```json
+{"event":"ssh_token","id":"7","token":"eyJ..."}
+{"event":"ssh_token","id":"7","error":".."}
+```
+The answer to an `ssh_token` command (netbird): a JWT for a NetBird SSH server that requires one, sent as the SSH password. Secret: the app keeps it in memory only. The helper gets it with the account's PKCE login (settings from management, page shown through `open_url`, code back on a loopback redirect URL), reuses a token for a few minutes and refreshes it without the browser while it can. An `error` here is not fatal: the tunnel stays up.
 
 ## Commands (stdin)
 
@@ -92,7 +99,10 @@ open until it is done there). Only http(s).
 {"cmd":"auth","id":"1","values":{"main:username:1":"alice"}}
 {"cmd":"cancel"}
 {"cmd":"detach"}
+{"cmd":"ssh_token","id":"7"}
 ```
+
+`ssh_token` (netbird) asks for a NetBird SSH JWT; the answer is an `ssh_token` event with the same `id`. A helper that does not know it ignores it, so the app gives up after its own timeout.
 
 `detach` (openconnect) exits without ending the session at the gateway,
 so it can be resumed with the cookie; closing stdin logs out. A helper
