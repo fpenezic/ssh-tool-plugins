@@ -51,80 +51,143 @@ type sshTokens struct {
 	provider *mgmProto.ProviderConfig
 	jwt      string
 	issued   time.Time
+	expires  time.Time // zero = the token says nothing
 	refresh  string
+	// inflight is the request being answered now: concurrent ones wait
+	// for its result (a failure included) instead of queueing a login each.
+	inflight *tokenCall
+}
+
+type tokenCall struct {
+	done chan struct{}
+	jwt  string
+	err  error
 }
 
 var sshJWT sshTokens
 
-// token returns a JWT for NetBird SSH, logging in when it must.
+// fresh reports whether the cached token can be handed out: young enough
+// for the server's age limit and not about to expire.
+func (s *sshTokens) fresh(now time.Time) bool {
+	if s.jwt == "" || now.Sub(s.issued) >= sshTokenReuse {
+		return false
+	}
+	return s.expires.IsZero() || s.expires.Sub(now) > time.Minute
+}
+
+// token returns a JWT for NetBird SSH, logging in when it must. One login
+// at a time: a request arriving during one gets its result.
 func (s *sshTokens) token(ctx context.Context, client *embed.Client) (string, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.jwt != "" && time.Since(s.issued) < sshTokenReuse {
-		return s.jwt, nil
+	if s.fresh(time.Now()) {
+		jwt := s.jwt
+		s.mu.Unlock()
+		return jwt, nil
 	}
-	if s.provider == nil {
+	if c := s.inflight; c != nil {
+		s.mu.Unlock()
+		select {
+		case <-c.done:
+			return c.jwt, c.err
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	c := &tokenCall{done: make(chan struct{})}
+	s.inflight = c
+	s.mu.Unlock()
+
+	c.jwt, c.err = s.obtain(ctx, client)
+
+	s.mu.Lock()
+	s.inflight = nil
+	s.mu.Unlock()
+	close(c.done)
+	return c.jwt, c.err
+}
+
+// obtain refreshes or logs in. The cache fields are touched under s.mu;
+// the slow parts (management, token endpoint, browser) run without it.
+func (s *sshTokens) obtain(ctx context.Context, client *embed.Client) (string, error) {
+	s.mu.Lock()
+	provider, refresh := s.provider, s.refresh
+	s.mu.Unlock()
+	if provider == nil {
 		p, err := pkceProvider(ctx, client)
 		if err != nil {
 			return "", err
 		}
+		provider = p
+		s.mu.Lock()
 		s.provider = p
+		s.mu.Unlock()
 	}
-	if s.refresh != "" {
-		tr, err := tokenRequest(ctx, s.provider, url.Values{
+	if refresh != "" {
+		if tr, err := tokenRequest(ctx, provider, url.Values{
 			"grant_type":    {"refresh_token"},
-			"refresh_token": {s.refresh},
-		})
-		if err == nil {
-			if err := s.take(tr); err == nil {
-				return s.jwt, nil
+			"refresh_token": {refresh},
+		}); err == nil {
+			if jwt, err := s.take(tr); err == nil {
+				return jwt, nil
 			}
 		}
+		s.mu.Lock()
 		s.refresh = "" // expired or revoked: log in again
+		s.mu.Unlock()
 	}
-	tr, err := pkceLogin(ctx, s.provider, openURL)
+	tr, err := pkceLogin(ctx, provider, openURL)
 	if err != nil {
 		return "", err
 	}
-	if err := s.take(tr); err != nil {
-		return "", err
-	}
-	return s.jwt, nil
+	return s.take(tr)
 }
 
 // take stores a token response: the ID token when the provider says so
 // (NetBird's UseIDToken), else the access token.
-func (s *sshTokens) take(tr *tokenResponse) error {
+func (s *sshTokens) take(tr *tokenResponse) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	jwt := tr.AccessToken
 	if s.provider.GetUseIDToken() {
 		jwt = tr.IDToken
 	}
 	if jwt == "" {
-		return errors.New("the identity provider returned no usable token")
+		return "", errors.New("the identity provider returned no usable token")
 	}
 	s.jwt = jwt
-	s.issued = jwtIssuedAt(jwt)
+	s.issued, s.expires = jwtTimes(jwt)
 	if tr.RefreshToken != "" {
 		s.refresh = tr.RefreshToken
 	}
-	return nil
+	return jwt, nil
 }
 
-// jwtIssuedAt is the token's iat (what the SSH server measures the age
-// from), or now when it cannot be read.
-func jwtIssuedAt(jwt string) time.Time {
+// jwtTimes reads the token's iat (what the SSH server measures the age
+// from; now when unreadable) and exp (zero when absent).
+func jwtTimes(jwt string) (issued, expires time.Time) {
+	issued = time.Now()
 	parts := strings.Split(jwt, ".")
-	if len(parts) == 3 {
-		if b, err := base64.RawURLEncoding.DecodeString(parts[1]); err == nil {
-			var c struct {
-				Iat float64 `json:"iat"`
-			}
-			if json.Unmarshal(b, &c) == nil && c.Iat > 0 {
-				return time.Unix(int64(c.Iat), 0)
-			}
-		}
+	if len(parts) != 3 {
+		return issued, time.Time{}
 	}
-	return time.Now()
+	b, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return issued, time.Time{}
+	}
+	var c struct {
+		Iat float64 `json:"iat"`
+		Exp float64 `json:"exp"`
+	}
+	if json.Unmarshal(b, &c) != nil {
+		return issued, time.Time{}
+	}
+	if c.Iat > 0 {
+		issued = time.Unix(int64(c.Iat), 0)
+	}
+	if c.Exp > 0 {
+		expires = time.Unix(int64(c.Exp), 0)
+	}
+	return issued, expires
 }
 
 // pkceProvider asks management for the account's PKCE flow settings.
@@ -282,11 +345,13 @@ func pkceLogin(ctx context.Context, p *mgmProto.ProviderConfig, open func(string
 			qs := r.URL.Query()
 			var res result
 			switch {
+			case subtle.ConstantTimeCompare([]byte(qs.Get("state")), []byte(state)) != 1:
+				// Not ours (an error response carries the state too):
+				// keep waiting for the real callback.
+				http.Error(w, "unexpected login callback", http.StatusBadRequest)
+				return
 			case qs.Get("error") != "":
 				res.err = fmt.Errorf("login refused: %s %s", qs.Get("error"), qs.Get("error_description"))
-			case subtle.ConstantTimeCompare([]byte(qs.Get("state")), []byte(state)) != 1:
-				http.Error(w, "unexpected login callback", http.StatusBadRequest)
-				return // not ours: keep waiting
 			case qs.Get("code") == "":
 				res.err = errors.New("login callback without a code")
 			default:

@@ -32,14 +32,26 @@ func TestPeersOf(t *testing.T) {
 	}
 	got := peersOf(nm, status)
 	want := []peer{
-		{Name: "archive", FQDN: "archive.nb.example.com", IP: "100.90.1.9"},
-		{Name: "db", FQDN: "db.nb.example.com", IP: "100.90.1.8", Online: true, SSHHostKey: "ssh-ed25519 BBBB"},
-		{Name: "web", FQDN: "web.nb.example.com", IP: "100.90.1.7", IPv6: "fd00::7", Online: true, Connected: true, SSHHostKey: "ssh-ed25519 AAAA host", Version: "0.84.0"},
+		{ID: "kold", Name: "archive", FQDN: "archive.nb.example.com", IP: "100.90.1.9"},
+		{ID: "kdb", Name: "db", FQDN: "db.nb.example.com", IP: "100.90.1.8", Online: true, SSHHostKey: "ssh-ed25519 BBBB"},
+		{ID: "kweb", Name: "web", FQDN: "web.nb.example.com", IP: "100.90.1.7", IPv6: "fd00::7", Online: true, Connected: true, SSHHostKey: "ssh-ed25519 AAAA host", Version: "0.84.0"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("peersOf:\n got %+v\nwant %+v", got, want)
 	}
 	if peersJSON(peersOf(nil, nil)) != "[]" {
 		t.Fatalf("nil map should give an empty list")
+	}
+}
+
+func TestPeersComplete(t *testing.T) {
+	if peersComplete(nil) || peersComplete(&mgmProto.NetworkMap{}) {
+		t.Fatal("a map without the peer list is not complete")
+	}
+	if !peersComplete(&mgmProto.NetworkMap{RemotePeersIsEmpty: true}) {
+		t.Fatal("an explicitly empty list is complete")
+	}
+	if !peersComplete(&mgmProto.NetworkMap{OfflinePeers: []*mgmProto.RemotePeerConfig{{WgPubKey: "k"}}}) {
+		t.Fatal("offline peers alone are a list")
 	}
 }

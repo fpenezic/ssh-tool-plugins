@@ -34,8 +34,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -195,7 +197,7 @@ func main() {
 			lastInfo = j
 			emit(map[string]any{"event": "info", "info": info})
 		}
-		if nm != nil {
+		if peersComplete(nm) {
 			peers := peersOf(nm, status)
 			if j := peersJSON(peers); j != lastPeers {
 				lastPeers = j
@@ -219,20 +221,12 @@ func main() {
 	// closes stdin (or dies, which closes it too) -> graceful shutdown.
 	// This is the only shutdown path besides signals, and it works
 	// identically on Windows and Unix.
-	sc := bufio.NewScanner(os.Stdin)
-	for sc.Scan() {
-		var c struct {
-			Cmd string `json:"cmd"`
-			ID  string `json:"id"`
-		}
-		if json.Unmarshal(sc.Bytes(), &c) != nil {
-			continue
-		}
-		switch c.Cmd {
+	readCommands(os.Stdin, func(cmd, id string) {
+		switch cmd {
 		case "ssh_token":
-			go handleSSHToken(client, c.ID)
+			go handleSSHToken(client, id)
 		}
-	}
+	})
 
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer stopCancel()
@@ -272,4 +266,35 @@ func networkMapOf(client *embed.Client, sr *mgmProto.SyncResponse) *mgmProto.Net
 		return nil
 	}
 	return res.NetworkMap
+}
+
+// readCommands reads JSON command lines until EOF (or a read error). A line
+// longer than the buffer is skipped through its newline, not taken for the
+// end of input.
+func readCommands(r io.Reader, handle func(cmd, id string)) {
+	br := bufio.NewReaderSize(r, 64<<10)
+	for {
+		line, err := br.ReadSlice('\n')
+		if errors.Is(err, bufio.ErrBufferFull) {
+			for errors.Is(err, bufio.ErrBufferFull) {
+				_, err = br.ReadSlice('\n')
+			}
+			if err != nil {
+				return
+			}
+			continue
+		}
+		if len(line) > 0 {
+			var c struct {
+				Cmd string `json:"cmd"`
+				ID  string `json:"id"`
+			}
+			if json.Unmarshal(line, &c) == nil && c.Cmd != "" {
+				handle(c.Cmd, c.ID)
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
 }

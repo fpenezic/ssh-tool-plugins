@@ -19,11 +19,20 @@ func fakeJWT(iat int64) string {
 }
 
 func TestJWTIssuedAt(t *testing.T) {
-	if got := jwtIssuedAt(fakeJWT(1700000000)); got.Unix() != 1700000000 {
-		t.Fatalf("iat = %v", got)
+	if got, exp := jwtTimes(fakeJWT(1700000000)); got.Unix() != 1700000000 || !exp.IsZero() {
+		t.Fatalf("iat = %v exp = %v", got, exp)
 	}
-	if got := jwtIssuedAt("not.a.jwt"); time.Since(got) > time.Minute {
+	if got, _ := jwtTimes("not.a.jwt"); time.Since(got) > time.Minute {
 		t.Fatalf("unreadable token should count as issued now, got %v", got)
+	}
+	// Young but about to expire: not reused.
+	s := sshTokens{jwt: "x", issued: time.Now(), expires: time.Now().Add(30 * time.Second)}
+	if s.fresh(time.Now()) {
+		t.Fatal("a token expiring in 30 s must not be reused")
+	}
+	s.expires = time.Now().Add(time.Hour)
+	if !s.fresh(time.Now()) {
+		t.Fatal("a young token with a long expiry should be reused")
 	}
 }
 
@@ -61,9 +70,12 @@ func TestPKCELogin(t *testing.T) {
 			t.Errorf("auth URL = %s", auth)
 		}
 		go func() {
-			// A stray callback with the wrong state is ignored.
-			if resp, err := http.Get("http://127.0.0.1:53917/?state=bogus&code=x"); err == nil {
-				resp.Body.Close()
+			// Stray callbacks with the wrong state are ignored, an error
+			// response among them.
+			for _, stray := range []string{"?state=bogus&code=x", "?error=access_denied", "?state=bogus&error=access_denied"} {
+				if resp, err := http.Get("http://127.0.0.1:53917/" + stray); err == nil {
+					resp.Body.Close()
+				}
 			}
 			if resp, err := http.Get("http://127.0.0.1:53917/?state=" + url.QueryEscape(q.Get("state")) + "&code=c0de"); err == nil {
 				resp.Body.Close()
@@ -76,7 +88,7 @@ func TestPKCELogin(t *testing.T) {
 	}
 	var s sshTokens
 	s.provider = p
-	if err := s.take(tr); err != nil || s.jwt != jwt || s.refresh != "rt" {
+	if got, err := s.take(tr); err != nil || got != jwt || s.jwt != jwt || s.refresh != "rt" {
 		t.Fatalf("take: %v jwt=%q refresh=%q", err, s.jwt, s.refresh)
 	}
 	// A young token is reused without asking anyone.
