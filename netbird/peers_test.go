@@ -15,7 +15,7 @@ func TestPeersOf(t *testing.T) {
 				AllowedIps:   []string{"10.20.0.0/16", "100.90.1.7/32", "fd00::7/128"},
 				Fqdn:         "web.nb.example.com.",
 				AgentVersion: "0.84.0",
-				SshConfig:    &mgmProto.SSHConfig{SshEnabled: true, SshPubKey: []byte("ssh-ed25519 AAAA host\n")},
+				SshConfig:    &mgmProto.SSHConfig{SshPubKey: []byte("ssh-ed25519 AAAA host\n")},
 			},
 			// Only the engine status knows this one's address.
 			{WgPubKey: "kdb", Fqdn: "db.nb.example.com", SshConfig: &mgmProto.SSHConfig{SshPubKey: []byte("ssh-ed25519 BBBB")}},
@@ -33,8 +33,8 @@ func TestPeersOf(t *testing.T) {
 	got := peersOf(nm, status)
 	want := []peer{
 		{Name: "archive", FQDN: "archive.nb.example.com", IP: "100.90.1.9"},
-		{Name: "db", FQDN: "db.nb.example.com", IP: "100.90.1.8", Online: true},
-		{Name: "web", FQDN: "web.nb.example.com", IP: "100.90.1.7", IPv6: "fd00::7", Online: true, Connected: true, SSH: true, SSHHostKey: "ssh-ed25519 AAAA host", Version: "0.84.0"},
+		{Name: "db", FQDN: "db.nb.example.com", IP: "100.90.1.8", Online: true, SSHHostKey: "ssh-ed25519 BBBB"},
+		{Name: "web", FQDN: "web.nb.example.com", IP: "100.90.1.7", IPv6: "fd00::7", Online: true, Connected: true, SSHHostKey: "ssh-ed25519 AAAA host", Version: "0.84.0"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("peersOf:\n got %+v\nwant %+v", got, want)

@@ -20,10 +20,12 @@ type peer struct {
 	IPv6      string `json:"ipv6,omitempty"`
 	Online    bool   `json:"online"`
 	Connected bool   `json:"connected"`
-	// SSH is true when the peer runs the NetBird SSH server.
-	SSH bool `json:"ssh,omitempty"`
-	// SSHHostKey is that server's host key (authorized_keys line), so
-	// the app can trust it without asking.
+	// SSHHostKey is the host key of the peer's NetBird SSH server
+	// (authorized_keys line), as management publishes it, so the app can
+	// trust that server without asking. Management sends it for every
+	// peer that has one, whether or not the server is turned on there
+	// (remote peers' SSHConfig carries no sshEnabled), so it does not
+	// say NetBird SSH is on.
 	SSHHostKey string `json:"ssh_host_key,omitempty"`
 	Version    string `json:"version,omitempty"`
 }
@@ -75,12 +77,7 @@ func peersOf(nm *mgmProto.NetworkMap, status map[string]connState) []peer {
 					p.FQDN = strings.TrimSuffix(st.FQDN, ".")
 				}
 			}
-			if sc := rp.GetSshConfig(); sc != nil {
-				p.SSH = sc.GetSshEnabled()
-				if p.SSH {
-					p.SSHHostKey = strings.TrimSpace(string(sc.GetSshPubKey()))
-				}
-			}
+			p.SSHHostKey = strings.TrimSpace(string(rp.GetSshConfig().GetSshPubKey()))
 			p.Name = p.FQDN
 			if i := strings.IndexByte(p.Name, '.'); i > 0 {
 				p.Name = p.Name[:i]
