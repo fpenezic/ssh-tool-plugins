@@ -404,12 +404,7 @@ func pkceLoginOn(ctx context.Context, p *mgmProto.ProviderConfig, open func(stri
 			default:
 				res.code = qs.Get("code")
 			}
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			if res.err != nil {
-				_, _ = io.WriteString(w, "<html><body><p>NetBird SSH login failed. You can close this tab.</p></body></html>")
-			} else {
-				_, _ = io.WriteString(w, "<html><body><p>NetBird SSH login done. You can close this tab and return to ssh-tool.</p></body></html>")
-			}
+			writeLoginPage(w, res.err == nil)
 			select {
 			case done <- res:
 			default:
@@ -455,4 +450,41 @@ func handleSSHToken(client *embed.Client, id string) {
 		ev["token"] = tok
 	}
 	emit(ev)
+}
+
+// loginPage is what the browser shows after the IdP's redirect, in
+// ssh-tool's sign-in page look (Catppuccin Mocha, Latte when the system is
+// light). No external resources. After a success it tries to close itself;
+// browsers allow that only for tabs a script opened, so the text says to
+// close it.
+const loginPage = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%[1]s - NetBird SSH</title>
+<style>
+:root{--bg:#11111b;--card:#1e1e2e;--line:#313244;--text:#cdd6f4;--muted:#a6adc8;--accent:%[2]s;--on:#1e1e2e;color-scheme:dark}
+@media (prefers-color-scheme: light){:root{--bg:#e6e9ef;--card:#eff1f5;--line:#ccd0da;--text:#4c4f69;--muted:#6c6f85;--accent:%[3]s;--on:#fff;color-scheme:light}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:32px 16px;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{width:100%%;max-width:400px;background:var(--card);border:1px solid var(--line);border-radius:18px;padding:32px}
+.brand{display:flex;align-items:center;gap:14px;margin-bottom:16px}
+.mark{width:48px;height:48px;border-radius:12px;background:var(--accent);color:var(--on);display:flex;align-items:center;justify-content:center;flex:none}
+h1{font-size:20px;margin:0;font-weight:800}
+.sub{margin:2px 0 0;color:var(--muted);font-size:14px}
+p.msg{margin:0;color:var(--muted)}
+</style></head><body><main>
+<div class="brand"><span class="mark" aria-hidden="true">%[4]s</span><div><h1>NetBird SSH</h1><p class="sub">%[1]s</p></div></div>
+<p class="msg">%[5]s</p>
+</main>%[6]s</body></html>`
+
+func writeLoginPage(w http.ResponseWriter, ok bool) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	title, dark, light := "Login failed", "#f38ba8", "#d20f39"
+	mark := `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>`
+	msg, script := "The login was not completed. You can close this tab; ssh-tool shows what happened.", ""
+	if ok {
+		title, dark, light = "Logged in", "#a6e3a1", "#40a02b"
+		mark = `<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`
+		msg = "ssh-tool finishes connecting. This tab closes by itself in a moment; if it stays open, close it."
+		script = `<script>setTimeout(function(){window.close()},2500)</script>`
+	}
+	_, _ = fmt.Fprintf(w, loginPage, title, dark, light, mark, msg, script)
 }

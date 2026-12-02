@@ -162,3 +162,14 @@ func TestRefreshWithoutIDTokenKeepsToken(t *testing.T) {
 		t.Fatal("an accepted refresh without an ID token must keep the refresh token")
 	}
 }
+
+func TestLoginPage(t *testing.T) {
+	for _, ok := range []bool{true, false} {
+		rec := httptest.NewRecorder()
+		writeLoginPage(rec, ok)
+		b := rec.Body.String()
+		if strings.Contains(b, "%!") || !strings.Contains(b, "<h1>NetBird SSH</h1>") || strings.Contains(b, "window.close()") != ok {
+			t.Fatalf("ok=%v page = %s", ok, b)
+		}
+	}
+}
