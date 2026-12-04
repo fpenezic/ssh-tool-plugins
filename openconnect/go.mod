@@ -15,7 +15,7 @@ require (
 	github.com/google/certificate-transparency-go v1.3.2 // indirect
 	github.com/klauspost/compress v1.18.7 // indirect
 	github.com/pierrec/lz4/v4 v4.1.34 // indirect
-	github.com/pion/dtls/v3 v3.1.13 // indirect
+	github.com/pion/dtls/v3 v3.1.14 // indirect
 	github.com/pion/logging v0.2.4 // indirect
 	github.com/pion/transport/v5 v5.0.0 // indirect
 	github.com/sagernet/sing v0.8.12-0.20260702081104-2ded2af32d3d // indirect
