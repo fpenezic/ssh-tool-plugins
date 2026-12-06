@@ -6,7 +6,7 @@ toolchain go1.26.10
 
 require (
 	github.com/anchore/go-lzo v0.1.1
-	github.com/pierrec/lz4/v4 v4.1.34
+	github.com/pierrec/lz4/v4 v4.1.35
 	golang.org/x/crypto v0.59.0
 	golang.zx2c4.com/wireguard v0.0.0-20260522210424-ecfc5a8d5446
 )
