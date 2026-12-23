@@ -2,7 +2,7 @@ module github.com/fpenezic/ssh-tool-plugins/openconnect
 
 go 1.26.3
 
-toolchain go1.26.11
+toolchain go1.26.12
 
 require (
 	github.com/sagernet/sing-openconnect v0.1.0
@@ -21,8 +21,8 @@ require (
 	github.com/sagernet/sing v0.8.12-0.20260702081104-2ded2af32d3d // indirect
 	github.com/smallstep/pkcs7 v0.1.1 // indirect
 	github.com/youmark/pkcs8 v0.0.0-20240726163527-a2c0da244d78 // indirect
-	golang.org/x/crypto v0.61.0 // indirect
-	golang.org/x/net v0.64.0 // indirect
+	golang.org/x/crypto v0.62.0 // indirect
+	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/time v0.14.0 // indirect
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
