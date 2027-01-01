@@ -13,6 +13,7 @@ in the process list):
 | Plugin | Variable | Meaning |
 | --- | --- | --- |
 | netbird | `SSHTOOL_NB_SETUP_KEY` | setup key, first registration only |
+| netbird | `SSHTOOL_NB_IDENTITY` | this machine's key from an earlier `identity` event (`--login browser`, `--logout`) |
 | tailscale | `SSHTOOL_TS_AUTHKEY` | auth key, first registration only |
 | openconnect | `SSHTOOL_OC_CERT`, `SSHTOOL_OC_KEY` | client certificate chain and key, PEM |
 | openconnect | `SSHTOOL_OC_KEY_PASSWORD` | password of an encrypted key (optional) |
@@ -21,6 +22,8 @@ in the process list):
 | openconnect | `SSHTOOL_OC_DEBUG` | `1` = the VPN engine's debug log on stderr |
 | openvpn | `SSHTOOL_OVPN_CONFIG` | the .ovpn configuration, every file inline |
 | checkpoint | `SSHTOOL_CP_DEBUG` | `1` = log the login and tunnel exchange on stderr |
+
+`--login browser` (netbird, tailscale) signs the machine in through the browser instead of a key: the login page comes as an `open_url` event before `ready`, only when a sign-in is needed (a new machine, or one whose sign-in expired). The helper allows five minutes for it, so the app's own start timeout must be longer. `--logout` (same plugins) removes this machine from the network and exits: 0 when done, an `error` event and 1 otherwise. Helpers before netbird-v1.13 and tailscale-v1.10 do not know either flag.
 
 `--version` prints the release tag the binary was built from and exits.
 `--check` (openvpn) validates `SSHTOOL_OVPN_CONFIG` and prints one
@@ -85,7 +88,21 @@ other error, a rejected login above all, is not retried elsewhere.
 ```
 A login page for the user's browser (openvpn: the server holds the login
 open until it is done there; netbird: the NetBird SSH login an `ssh_token`
-command started). Only http(s).
+command started; netbird, tailscale: the sign-in of `--login browser`). Only
+http(s).
+
+```json
+{"event":"identity","key":".."}
+```
+The machine's private key after a sign-in (netbird, `--login browser`). Secret: the app stores it encrypted for this machine only, never synced, and passes it back in `SSHTOOL_NB_IDENTITY`. The helper does not write it to disk. Tailscale keeps its identity in the state dir instead.
+
+```json
+{"event":"login","expires":1798922484}
+{"event":"login","id":"9","expires":1798922488}
+{"event":"login","id":"9","error":".."}
+{"event":"login","expired":true}
+```
+The sign-in of `--login browser`: when it ends (unix seconds, 0 = it does not), sent once the tunnel is up and whenever it changes. Tailscale also sends one with 0 before `ready`, as soon as the user is done in the browser: the machine is a device of the network from then on, even if the start fails. With an `id` it answers a `login` command; an `error` there is not fatal. `expired` comes right before the fatal `error` of a tunnel whose sign-in ran out.
 
 ```json
 {"event":"ssh_token","id":"7","token":"eyJ..."}
@@ -100,7 +117,10 @@ The answer to an `ssh_token` command (netbird): a JWT for a NetBird SSH server t
 {"cmd":"cancel"}
 {"cmd":"detach"}
 {"cmd":"ssh_token","id":"7"}
+{"cmd":"login","id":"9"}
 ```
+
+`login` (netbird, tailscale with `--login browser`) signs in again while the tunnel stays up, to push its end further: `open_url`, then a `login` event with the same `id`.
 
 `ssh_token` (netbird) asks for a NetBird SSH JWT; the answer is an `ssh_token` event with the same `id`. A helper that does not know it ignores it, so the app gives up after its own timeout.
 

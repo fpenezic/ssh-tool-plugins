@@ -16,18 +16,23 @@
 //	{"event":"info","info":{...}}                addresses, routes, DNS domains (dns.go); at start and on change
 //	{"event":"peers","list":[...]}               the network map's peers (peers.go); at start and on change
 //	{"event":"error","error":"..."}              fatal startup problem
-//	{"event":"open_url","url":"..."}             NetBird SSH login page (sshjwt.go)
+//	{"event":"open_url","url":"..."}             login page: NetBird SSH (sshjwt.go) or --login browser (signin.go)
+//	{"event":"identity","key":"..."}             this machine's private key, for the app to keep (--login browser)
+//	{"event":"login","expires":N}                the sign-in's deadline; also answers the login command (or "error")
 //	{"event":"ssh_token","id":"..","token":".."} answer to the ssh_token command (or "error")
 //
 // Commands (JSON lines on stdin):
 //
 //	{"cmd":"ssh_token","id":".."}                a JWT for NetBird SSH (sshjwt.go)
+//	{"cmd":"login","id":".."}                    sign in again while the tunnel runs (signin.go)
 //
 // The setup key arrives via the SSHTOOL_NB_SETUP_KEY environment
 // variable, never argv (argv is world-readable in the process list).
 // The config is in memory (see the ConfigPath note in main), so every
 // start registers this machine as a new peer: a reusable key (with
 // ephemeral peers, so the old ones are removed) is what this expects.
+// With --login browser the machine is one lasting peer instead: its key
+// comes back from the app in SSHTOOL_NB_IDENTITY.
 package main
 
 import (
@@ -85,6 +90,8 @@ func main() {
 	device := flag.String("device", "ssh-tool", "device name this peer registers under")
 	stateDir := flag.String("state-dir", "", "directory for netbird config + state (required)")
 	logLevel := flag.String("log-level", "warn", "netbird client log level")
+	login := flag.String("login", "key", "how this machine signs in: key (setup key) or browser")
+	logout := flag.Bool("logout", false, "sign this machine (SSHTOOL_NB_IDENTITY) out of the account and exit")
 	showVersion := flag.Bool("version", false, "print helper version and exit")
 	flag.Parse()
 
@@ -102,9 +109,21 @@ func main() {
 		fatal("state dir: %v", err)
 	}
 
+	if *login != "key" && *login != "browser" {
+		fatal("--login must be key or browser")
+	}
+	browser := *login == "browser"
 	setupKey := os.Getenv("SSHTOOL_NB_SETUP_KEY")
-	if setupKey == "" {
+	identity := os.Getenv("SSHTOOL_NB_IDENTITY")
+	var app *parent
+	if !*logout { // that one runs without a stdin to follow
+		app = followParent(os.Stdin, func() { os.Exit(0) })
+	}
+	if setupKey == "" && !browser && !*logout {
 		fatal("no setup key (SSHTOOL_NB_SETUP_KEY) provided")
+	}
+	if *logout && identity == "" {
+		fatal("no identity (SSHTOOL_NB_IDENTITY) to sign out")
 	}
 
 	// The netbird client logs through logrus to stderr; keep our
@@ -138,17 +157,38 @@ func main() {
 	// sidesteps the collision entirely. This - not netstack mode - was
 	// the "wt0 / bind 51820 / panic" crash on Windows.
 	randomPort := 0
-	client, err := embed.New(embed.Options{
-		DeviceName:    *device,
-		SetupKey:      setupKey,
-		ManagementURL: *management,
-		StatePath:     filepath.Join(*stateDir, "state.json"),
-		WireguardPort: &randomPort,
-		LogOutput:     os.Stderr,
-		LogLevel:      *logLevel,
-	})
-	if err != nil {
-		fatal("netbird client: %v", err)
+	newClient := func(setupKey, privateKey string) (*embed.Client, error) {
+		return embed.New(embed.Options{
+			DeviceName:    *device,
+			SetupKey:      setupKey,
+			PrivateKey:    privateKey,
+			ManagementURL: *management,
+			StatePath:     filepath.Join(*stateDir, "state.json"),
+			WireguardPort: &randomPort,
+			LogOutput:     os.Stderr,
+			LogLevel:      *logLevel,
+		})
+	}
+	byKey := func(k string) (*embed.Client, error) { return newClient("", k) }
+	var client *embed.Client
+	var err error
+	switch {
+	case *logout:
+		if client, err = byKey(identity); err == nil {
+			err = signOut(context.Background(), client)
+		}
+		if err != nil {
+			fatal("netbird sign-out: %v", err)
+		}
+		return
+	case browser:
+		if client, err = signedInClient(context.Background(), byKey, identity, *device); err != nil {
+			fatal("netbird sign-in: %v", err)
+		}
+	default:
+		if client, err = newClient(setupKey, ""); err != nil {
+			fatal("netbird client: %v", err)
+		}
 	}
 
 	startCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -208,6 +248,23 @@ func main() {
 	}
 	sendInfo()
 
+	var sess *session
+	if browser {
+		sess = &session{client: client, device: *device}
+		go func() {
+			for {
+				if err := sess.check(); err != nil {
+					_ = ln.Close()
+					if errors.Is(err, errSignInExpired) {
+						emit(map[string]any{"event": "login", "expired": true})
+					}
+					fatal("%v", err)
+				}
+				time.Sleep(3 * time.Second)
+			}
+		}()
+	}
+
 	// Status heartbeat: connected peer count. Also proves liveness.
 	go func() {
 		t := time.NewTicker(15 * time.Second)
@@ -221,10 +278,14 @@ func main() {
 	// closes stdin (or dies, which closes it too) -> graceful shutdown.
 	// This is the only shutdown path besides signals, and it works
 	// identically on Windows and Unix.
-	readCommands(os.Stdin, func(cmd, id string) {
+	app.serve(func(cmd, id string) {
 		switch cmd {
 		case "ssh_token":
 			go handleSSHToken(client, id)
+		case "login":
+			if sess != nil {
+				go sess.renew(context.Background(), id)
+			}
 		}
 	})
 
