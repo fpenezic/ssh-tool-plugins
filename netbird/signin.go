@@ -303,7 +303,7 @@ func (s *session) check() error {
 	if s.reported && at == s.synced {
 		return nil
 	}
-	if !s.reported && s.renewed {
+	if !s.reported && s.renewed && at != 0 {
 		// Renewed before the first report: the map still has the old end.
 		s.synced, s.reported = at, true
 		return nil

@@ -17,6 +17,7 @@ import (
 
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tsnet"
 )
 
@@ -179,12 +180,17 @@ func (s *signIn) renewing() int {
 	return s.renewal
 }
 
-// report sends the node key's expiry when it changed (0 = never expires).
+// report sends the node key's expiry when it changed (0 = never expires). It
+// also looks whether the node still runs, in case watch missed the end.
 func (s *signIn) report(ctx context.Context) {
-	exp, err := s.keyExpiry(ctx)
+	st, err := s.lc.StatusWithoutPeers(ctx)
 	if err != nil {
 		return
 	}
+	if st.BackendState == ipn.NeedsLogin.String() && s.renewing() == 0 {
+		s.expired()
+	}
+	exp := expiryOf(st)
 	s.mu.Lock()
 	same := s.told && exp == s.expires
 	s.expires, s.told = exp, true
@@ -199,10 +205,14 @@ func (s *signIn) keyExpiry(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	return expiryOf(st), nil
+}
+
+func expiryOf(st *ipnstate.Status) int64 {
 	if st.Self == nil || st.Self.KeyExpiry == nil || st.Self.KeyExpiry.IsZero() {
-		return 0, nil
+		return 0
 	}
-	return st.Self.KeyExpiry.Unix(), nil
+	return st.Self.KeyExpiry.Unix()
 }
 
 // renew answers one login command: a new sign-in while the node runs. Never
