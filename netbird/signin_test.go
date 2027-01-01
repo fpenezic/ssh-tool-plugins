@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -58,6 +60,24 @@ func TestLoginKindsAsk(t *testing.T) {
 		if q.Encode() != c.want {
 			t.Errorf("%s: %q, want %q", c.name, q.Encode(), c.want)
 		}
+	}
+}
+
+// A second sign-in waits for the callback port as long as one of ours has it,
+// and not for another program's.
+func TestCallbackPortOfOurs(t *testing.T) {
+	for _, ours := range []bool{true, false} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if ours {
+				w.Header().Set(callbackHeader, "1")
+			}
+			w.WriteHeader(http.StatusBadRequest)
+		}))
+		u, _ := url.Parse(srv.URL)
+		if got := ourLoginOn(context.Background(), []string{"http://localhost:" + u.Port() + "/"}); got != ours {
+			t.Errorf("ours %v, got %v", ours, got)
+		}
+		srv.Close()
 	}
 }
 

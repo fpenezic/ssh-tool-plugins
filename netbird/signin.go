@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -140,6 +141,11 @@ func signedInClient(ctx context.Context, newClient func(key string) (*embed.Clie
 	if err != nil {
 		return nil, err
 	}
+	if isNew {
+		// Before it is registered: ended right after, this process would
+		// leave a peer nobody has the key of.
+		emit(map[string]any{"event": "identity", "key": identity})
+	}
 	err = withManagement(ctx, client, func(mc *mgmclient.GrpcClient) error {
 		_, err := mc.Register("", jwt, machineInfo(ctx, device), nil, nil)
 		return err
@@ -147,7 +153,7 @@ func signedInClient(ctx context.Context, newClient func(key string) (*embed.Clie
 	if err != nil {
 		return nil, ownerError(err)
 	}
-	emit(map[string]any{"event": "identity", "key": identity})
+	emit(map[string]any{"event": "login", "expires": 0})
 	return client, nil
 }
 
@@ -190,16 +196,30 @@ func browserToken(ctx context.Context, client *embed.Client, extend bool, kind l
 	return jwt, nil
 }
 
-// waitCallbackListener is callbackListener that waits while another login
-// holds the port: the redirect URLs are the account's, so two profiles (or
-// NetBird's own client) signing in at once need the same one.
+// callbackHeader marks the answers of a login callback listener of ours.
+const callbackHeader = "X-Ssh-Tool-Login"
+
+// portGrace is how long a port held by some other program may take to come
+// free.
+const portGrace = 3 * time.Second
+
+// waitCallbackListener is callbackListener that waits while another login of
+// ours holds the port: the redirect URLs are the account's, so two profiles
+// signing in at once need the same one. Another program's port is an error
+// soon, for it may never come free.
 func waitCallbackListener(ctx context.Context, redirects []string) (net.Listener, string, error) {
 	wctx, cancel := context.WithTimeout(ctx, sshLoginTimeout)
 	defer cancel()
+	start := time.Now()
 	for {
 		ln, redirect, err := callbackListener(redirects)
 		if err == nil || !portTaken(err) {
 			return ln, redirect, err
+		}
+		if ourLoginOn(wctx, redirects) {
+			start = time.Now()
+		} else if time.Since(start) > portGrace {
+			return nil, "", err
 		}
 		select {
 		case <-wctx.Done():
@@ -207,6 +227,38 @@ func waitCallbackListener(ctx context.Context, redirects []string) (net.Listener
 		case <-time.After(time.Second):
 		}
 	}
+}
+
+// ourLoginOn asks the callback ports whether one of our logins has them.
+func ourLoginOn(ctx context.Context, redirects []string) bool {
+	c := &http.Client{
+		Timeout:       time.Second,
+		Transport:     &http.Transport{DisableKeepAlives: true}, // no proxy: it is this machine
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	for _, r := range redirects {
+		u, err := url.Parse(r)
+		if err != nil || u.Port() == "" || u.Hostname() != "localhost" && u.Hostname() != "127.0.0.1" && u.Hostname() != "::1" {
+			continue
+		}
+		host := "127.0.0.1" // as callbackListener binds
+		if u.Hostname() == "::1" {
+			host = "::1"
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodHead, "http://"+net.JoinHostPort(host, u.Port())+"/", nil)
+		if err != nil {
+			continue
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			continue
+		}
+		resp.Body.Close()
+		if resp.Header.Get(callbackHeader) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func portTaken(err error) bool {
@@ -310,6 +362,10 @@ func (s *session) extend(ctx context.Context) (int64, error) {
 // signOut removes this machine's peer from the account (--logout).
 func signOut(ctx context.Context, client *embed.Client) error {
 	err := withManagement(ctx, client, func(mc *mgmclient.GrpcClient) error { return mc.Logout() })
+	// The client wraps it with %w, which status.FromError looks through.
+	if s, ok := status.FromError(err); ok && s.Code() == codes.NotFound {
+		return nil // gone already (removed in the dashboard)
+	}
 	if err != nil {
 		return errors.New(serverText(err))
 	}

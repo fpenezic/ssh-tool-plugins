@@ -94,7 +94,7 @@ http(s).
 ```json
 {"event":"identity","key":".."}
 ```
-The machine's private key after a sign-in (netbird, `--login browser`). Secret: the app stores it encrypted for this machine only, never synced, and passes it back in `SSHTOOL_NB_IDENTITY`. The helper does not write it to disk. Tailscale keeps its identity in the state dir instead.
+The machine's new private key (netbird, `--login browser`), sent right before it is registered: until a `login` event or `ready` it is not known that it was. Secret: the app stores it encrypted for this machine only, never synced, and passes it back in `SSHTOOL_NB_IDENTITY`. The helper does not write it to disk. Tailscale keeps its identity in the state dir instead.
 
 ```json
 {"event":"login","expires":1798922484}
@@ -102,7 +102,7 @@ The machine's private key after a sign-in (netbird, `--login browser`). Secret: 
 {"event":"login","id":"9","error":".."}
 {"event":"login","expired":true}
 ```
-The sign-in of `--login browser`: when it ends (unix seconds, 0 = it does not), sent once the tunnel is up and whenever it changes. Tailscale also sends one with 0 before `ready`, as soon as the user is done in the browser: the machine is a device of the network from then on, even if the start fails. With an `id` it answers a `login` command; an `error` there is not fatal. `expired` comes right before the fatal `error` of a tunnel whose sign-in ran out.
+The sign-in of `--login browser`: when it ends (unix seconds, 0 = it does not), sent once the tunnel is up and whenever it changes. One with 0 comes before `ready`, as soon as the user is done in the browser: the machine is a device of the network from then on, even if the start fails. With an `id` it answers a `login` command; an `error` there is not fatal. `expired` comes right before the fatal `error` of a tunnel whose sign-in ran out.
 
 ```json
 {"event":"ssh_token","id":"7","token":"eyJ..."}
