@@ -316,6 +316,9 @@ func (s *session) check() error {
 	return nil
 }
 
+// errEndedBefore: a renewal that went through too late for its tunnel.
+var errEndedBefore = errors.New("this computer is signed in again, but the tunnel had ended before that - connect again")
+
 // sessionEnded is the error to stop with once management ended the session,
 // nil while a renewal is still open in the browser: stopping would throw the
 // user's login away. The tunnel is down either way; after a renewal that went
@@ -328,7 +331,7 @@ func (s *session) sessionEnded() error {
 		return nil
 	}
 	if s.ended && s.renewed {
-		return errors.New("the tunnel ended before the sign-in was renewed - connect again")
+		return errEndedBefore
 	}
 	return errSignInExpired
 }
@@ -347,10 +350,16 @@ func (s *session) renew(ctx context.Context, id string) {
 	at, err := s.extend(ctx)
 	s.mu.Lock()
 	s.renewing = false
+	ended := s.ended
 	if err == nil {
 		s.expires, s.renewed = at, true
 	}
 	s.mu.Unlock()
+	if err == nil && ended {
+		// Signed in, but the tunnel was over before: check stops it now.
+		emit(map[string]any{"event": "login", "expires": at})
+		err = errEndedBefore
+	}
 	if err != nil {
 		emit(map[string]any{"event": "login", "id": id, "error": err.Error()})
 		return
@@ -387,7 +396,9 @@ func signOut(ctx context.Context, client *embed.Client) error {
 	if s, ok := status.FromError(err); ok && s.Code() == codes.NotFound {
 		return nil // gone already (removed in the dashboard)
 	}
-	if isDenied(err, "") {
+	// That text alone: other refusals (the server could not look the role up,
+	// the user is blocked) may pass.
+	if isDenied(err, "") && strings.HasSuffix(serverText(err), "= permission denied") {
 		// Management deletes the peer with its owner's rights.
 		return errRoleMayNot
 	}
