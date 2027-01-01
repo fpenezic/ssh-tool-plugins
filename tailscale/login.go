@@ -174,6 +174,19 @@ func (s *signIn) watch(ctx context.Context) {
 	}
 }
 
+// noRenewalSince returns a check that no renewal is open now and none was
+// since this call: a state read in between can be from before it went through.
+func (s *signIn) noRenewalSince() func() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	open, count := s.renewal != 0, s.renewals
+	return func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return !open && s.renewal == 0 && s.renewals == count
+	}
+}
+
 func (s *signIn) renewing() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -183,11 +196,12 @@ func (s *signIn) renewing() int {
 // report sends the node key's expiry when it changed (0 = never expires). It
 // also looks whether the node still runs, in case watch missed the end.
 func (s *signIn) report(ctx context.Context) {
+	quiet := s.noRenewalSince()
 	st, err := s.lc.StatusWithoutPeers(ctx)
 	if err != nil {
 		return
 	}
-	if st.BackendState == ipn.NeedsLogin.String() && s.renewing() == 0 {
+	if st.BackendState == ipn.NeedsLogin.String() && quiet() {
 		s.expired()
 	}
 	exp := expiryOf(st)

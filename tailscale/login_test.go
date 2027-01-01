@@ -46,3 +46,23 @@ func TestTailscaleControl(t *testing.T) {
 		}
 	}
 }
+
+func TestNoRenewalSince(t *testing.T) {
+	s := &signIn{}
+	if quiet := s.noRenewalSince(); !quiet() {
+		t.Error("none at all")
+	}
+	quiet := s.noRenewalSince()
+	s.renewals, s.renewal = 1, 1
+	if quiet() {
+		t.Error("one is open")
+	}
+	during := s.noRenewalSince()
+	s.renewal = 0
+	if quiet() || during() {
+		t.Error("one went through meanwhile")
+	}
+	if later := s.noRenewalSince(); !later() {
+		t.Error("an old one does not count")
+	}
+}
