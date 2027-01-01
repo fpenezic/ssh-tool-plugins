@@ -38,6 +38,7 @@ import (
 	"sync"
 	"time"
 
+	"tailscale.com/envknob"
 	"tailscale.com/tsnet"
 )
 
@@ -122,12 +123,16 @@ func main() {
 	// sending everything to stderr, which the app forwards into its log.
 	log.SetOutput(os.Stderr)
 
-	if browser {
+	if browser || *logout {
+		// Its client uploads its log to Tailscale, the login page's address
+		// with it, also when the server is somebody's own Headscale.
+		envknob.SetNoLogsNoSupport()
 		// tsnet falls back to these, and a machine with one set would join by
 		// it with nobody signing in.
 		for _, k := range []string{"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE"} {
 			_ = os.Unsetenv(k)
 		}
+		authKey = ""
 	}
 	srv := &tsnet.Server{
 		Dir:       *stateDir,

@@ -366,6 +366,10 @@ func signOut(ctx context.Context, client *embed.Client) error {
 	if s, ok := status.FromError(err); ok && s.Code() == codes.NotFound {
 		return nil // gone already (removed in the dashboard)
 	}
+	if isDenied(err, "") {
+		// Management deletes the peer with its owner's rights.
+		return errors.New("the account's role may not remove devices, an administrator has to")
+	}
 	if err != nil {
 		return errors.New(serverText(err))
 	}
