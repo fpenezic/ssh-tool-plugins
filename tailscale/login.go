@@ -218,15 +218,6 @@ func (s *signIn) renew(ctx context.Context, id string) {
 	s.renewal = s.renewals
 	s.mu.Unlock()
 	exp, err := s.renewKey(ctx)
-	if err != nil {
-		// The key can have run out meanwhile; watch left that to this.
-		sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		st, serr := s.lc.StatusWithoutPeers(sctx)
-		cancel()
-		if serr == nil && st.BackendState == ipn.NeedsLogin.String() {
-			s.expired()
-		}
-	}
 	s.mu.Lock()
 	s.renewal = 0
 	if err == nil {
@@ -235,6 +226,13 @@ func (s *signIn) renew(ctx context.Context, id string) {
 	s.mu.Unlock()
 	if err != nil {
 		s.emit(map[string]any{"event": "login", "id": id, "error": err.Error()})
+		// The key can have run out during the renewal, which watch leaves to
+		// this. Read now that watch looks again, so no moment is missed.
+		sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if st, serr := s.lc.StatusWithoutPeers(sctx); serr == nil && st.BackendState == ipn.NeedsLogin.String() && s.renewing() == 0 {
+			s.expired()
+		}
 		return
 	}
 	s.emit(map[string]any{"event": "login", "id": id, "expires": exp})

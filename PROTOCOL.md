@@ -23,7 +23,7 @@ in the process list):
 | openvpn | `SSHTOOL_OVPN_CONFIG` | the .ovpn configuration, every file inline |
 | checkpoint | `SSHTOOL_CP_DEBUG` | `1` = log the login and tunnel exchange on stderr |
 
-`--login browser` (netbird, tailscale) signs the machine in through the browser instead of a key: the login page comes as an `open_url` event before `ready`, only when a sign-in is needed (a new machine, or one whose sign-in expired). The helper allows five minutes for it, so the app's own start timeout must be longer. `--logout` (same plugins) removes this machine from the network and exits: 0 when done, an `error` event and 1 otherwise. Helpers before netbird-v1.13 and tailscale-v1.10 do not know either flag.
+`--login browser` (netbird, tailscale) signs the machine in through the browser instead of a key: the login page comes as an `open_url` event before `ready`, only when a sign-in is needed (a new machine, or one whose sign-in expired). The helper allows five minutes for the page, and NetBird's waits up to five more before it while another sign-in of ours holds the callback port, so the app's own start timeout must be longer than both (the app uses 13 minutes). `--logout` (same plugins) removes this machine from the network and exits: 0 when done, an `error` event and 1 otherwise. Helpers before netbird-v1.13 and tailscale-v1.10 do not know either flag.
 
 `--version` prints the release tag the binary was built from and exits.
 `--check` (openvpn) validates `SSHTOOL_OVPN_CONFIG` and prints one
