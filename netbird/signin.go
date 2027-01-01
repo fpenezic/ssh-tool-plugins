@@ -275,6 +275,7 @@ type session struct {
 	mu       sync.Mutex
 	renewing bool
 	renewed  bool
+	ended    bool  // the session ran out while a renewal was open
 	synced   int64 // deadline in the last network map
 	expires  int64 // deadline in force, unix seconds, 0 = none
 	reported bool
@@ -287,7 +288,7 @@ func (s *session) check() error {
 	if err != nil {
 		if st, serr := s.client.Status(); serr == nil && st.ManagementState.Error != nil && isDenied(st.ManagementState.Error, "") {
 			if isDenied(st.ManagementState.Error, msgLoginExpired) {
-				return errSignInExpired
+				return s.sessionEnded()
 			}
 			return errors.New(serverText(st.ManagementState.Error))
 		}
@@ -315,6 +316,23 @@ func (s *session) check() error {
 	return nil
 }
 
+// sessionEnded is the error to stop with once management ended the session,
+// nil while a renewal is still open in the browser: stopping would throw the
+// user's login away. The tunnel is down either way; after a renewal that went
+// through the next start needs no page.
+func (s *session) sessionEnded() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.renewing {
+		s.ended = true
+		return nil
+	}
+	if s.ended && s.renewed {
+		return errors.New("the tunnel ended before the sign-in was renewed - connect again")
+	}
+	return errSignInExpired
+}
+
 // renew answers one login command: a new sign-in that leaves the tunnel up.
 // Never fatal.
 func (s *session) renew(ctx context.Context, id string) {
@@ -324,7 +342,7 @@ func (s *session) renew(ctx context.Context, id string) {
 		emit(map[string]any{"event": "login", "id": id, "error": "a sign-in is already open in the browser"})
 		return
 	}
-	s.renewing = true
+	s.renewing, s.renewed = true, false
 	s.mu.Unlock()
 	at, err := s.extend(ctx)
 	s.mu.Lock()
@@ -359,6 +377,9 @@ func (s *session) extend(ctx context.Context) (int64, error) {
 	return at, err
 }
 
+// errRoleMayNot is a sign-out that will not work later either.
+var errRoleMayNot = errors.New("the account's role may not remove devices, an administrator has to")
+
 // signOut removes this machine's peer from the account (--logout).
 func signOut(ctx context.Context, client *embed.Client) error {
 	err := withManagement(ctx, client, func(mc *mgmclient.GrpcClient) error { return mc.Logout() })
@@ -368,7 +389,7 @@ func signOut(ctx context.Context, client *embed.Client) error {
 	}
 	if isDenied(err, "") {
 		// Management deletes the peer with its owner's rights.
-		return errors.New("the account's role may not remove devices, an administrator has to")
+		return errRoleMayNot
 	}
 	if err != nil {
 		return errors.New(serverText(err))

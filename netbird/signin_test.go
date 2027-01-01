@@ -100,3 +100,23 @@ func TestWaitCallbackListener(t *testing.T) {
 		t.Error("no loopback redirect must fail at once")
 	}
 }
+
+// A session that runs out while the renewal is open waits for it.
+func TestSessionEndedDuringRenewal(t *testing.T) {
+	s := &session{}
+	if !errors.Is(s.sessionEnded(), errSignInExpired) {
+		t.Error("nobody renews: it has expired")
+	}
+	s.renewing = true
+	if err := s.sessionEnded(); err != nil {
+		t.Errorf("ended under the user: %v", err)
+	}
+	s.renewing = false
+	if !errors.Is(s.sessionEnded(), errSignInExpired) {
+		t.Error("the renewal failed: it has expired")
+	}
+	s.renewed = true
+	if err := s.sessionEnded(); err == nil || errors.Is(err, errSignInExpired) {
+		t.Errorf("renewed, but the tunnel is gone: %v", err)
+	}
+}

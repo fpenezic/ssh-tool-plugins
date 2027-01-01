@@ -177,6 +177,10 @@ func main() {
 		if client, err = byKey(identity); err == nil {
 			err = signOut(context.Background(), client)
 		}
+		if errors.Is(err, errRoleMayNot) {
+			emit(map[string]any{"event": "error", "error": err.Error(), "final": true})
+			os.Exit(1)
+		}
 		if err != nil {
 			fatal("netbird sign-out: %v", err)
 		}
