@@ -33,6 +33,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -76,6 +77,19 @@ var version = "dev"
 // kept in lockstep with the NetBird plugin so one app protocol range covers
 // every helper.
 const protocolVersion = 1
+
+// tailscaleControl reports whether the control server is Tailscale's own.
+func tailscaleControl(server string) bool {
+	if server == "" {
+		return true
+	}
+	u, err := url.Parse(server)
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	return h == "tailscale.com" || strings.HasSuffix(h, ".tailscale.com")
+}
 
 // logLine logs without the login page's address: whoever opens it can finish
 // the sign-in, so it goes to the app only.
@@ -124,9 +138,13 @@ func main() {
 	log.SetOutput(os.Stderr)
 
 	if browser || *logout {
-		// Its client uploads its log to Tailscale, the login page's address
-		// with it, also when the server is somebody's own Headscale.
-		envknob.SetNoLogsNoSupport()
+		// The client uploads its log to Tailscale, the login page's address
+		// with it. That is not for them when the server is somebody's own
+		// Headscale. Their own networks keep the upload: one that requires
+		// it turns a node without it off.
+		if !tailscaleControl(*controlURL) {
+			envknob.SetNoLogsNoSupport()
+		}
 		// tsnet falls back to these, and a machine with one set would join by
 		// it with nobody signing in.
 		for _, k := range []string{"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE"} {

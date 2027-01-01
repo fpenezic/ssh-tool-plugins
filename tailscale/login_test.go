@@ -32,3 +32,17 @@ func TestReadCommands(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 }
+
+func TestTailscaleControl(t *testing.T) {
+	for server, want := range map[string]bool{
+		"":                                   true,
+		"https://controlplane.tailscale.com": true,
+		"https://hs.example.com":             false,
+		"https://tailscale.com.example.com":  false,
+		"https://nottailscale.com":           false,
+	} {
+		if got := tailscaleControl(server); got != want {
+			t.Errorf("%q: %v", server, got)
+		}
+	}
+}
