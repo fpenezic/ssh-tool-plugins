@@ -203,6 +203,23 @@ func jwtTimes(jwt string) (issued, expires time.Time) {
 
 // pkceProvider asks management for the account's PKCE flow settings.
 func pkceProvider(ctx context.Context, client *embed.Client) (*mgmProto.ProviderConfig, error) {
+	mctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	mc, err := managementOf(mctx, client)
+	if err != nil {
+		return nil, err
+	}
+	defer mc.Close()
+	p, err := pkceSettings(mc, false)
+	if err != nil {
+		return nil, fmt.Errorf("NetBird SSH login: %w", err)
+	}
+	return p, nil
+}
+
+// managementOf opens a management connection as this client's peer, its
+// auth key included. The caller closes it; ctx bounds its whole life.
+func managementOf(ctx context.Context, client *embed.Client) (*mgmclient.GrpcClient, error) {
 	cfg, err := client.GetConfig()
 	if err != nil {
 		return nil, fmt.Errorf("netbird config: %w", err)
@@ -214,16 +231,19 @@ func pkceProvider(ctx context.Context, client *embed.Client) (*mgmProto.Provider
 	if cfg.ManagementURL == nil {
 		return nil, errors.New("no management URL")
 	}
-	mctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	mc, err := mgmclient.NewClient(mctx, cfg.ManagementURL.Host, key, cfg.ManagementURL.Scheme == "https", cfg.ManagementAuthKeyOption())
+	mc, err := mgmclient.NewClient(ctx, cfg.ManagementURL.Host, key, cfg.ManagementURL.Scheme == "https", cfg.ManagementAuthKeyOption())
 	if err != nil {
 		return nil, fmt.Errorf("management: %w", err)
 	}
-	defer mc.Close()
-	flow, err := mc.GetPKCEAuthorizationFlow(false)
+	return mc, nil
+}
+
+// pkceSettings asks for the account's PKCE flow. extend marks the renewal
+// of a peer's running session.
+func pkceSettings(mc *mgmclient.GrpcClient, extend bool) (*mgmProto.ProviderConfig, error) {
+	flow, err := mc.GetPKCEAuthorizationFlow(extend)
 	if err != nil {
-		return nil, fmt.Errorf("NetBird SSH login is not available on this management server (no PKCE flow): %w", err)
+		return nil, fmt.Errorf("not available on this management server (no PKCE flow): %w", err)
 	}
 	p := flow.GetProviderConfig()
 	if p == nil || p.GetClientID() == "" || p.GetAuthorizationEndpoint() == "" || p.GetTokenEndpoint() == "" || len(p.GetRedirectURLs()) == 0 {
@@ -337,10 +357,20 @@ func callbackListener(redirects []string) (net.Listener, string, error) {
 		return ln, r, nil
 	}
 	if lastErr != nil {
-		return nil, "", fmt.Errorf("no free login callback port (%v)", lastErr)
+		return nil, "", fmt.Errorf("no free login callback port (%w)", lastErr)
 	}
 	return nil, "", errors.New("the PKCE login has no loopback redirect URL")
 }
+
+// loginKind is what a browser login is for: the words on its page and in its
+// errors, and what the identity provider is asked besides the code.
+type loginKind struct {
+	title string // "NetBird SSH"
+	done  string // the sentence shown after a success
+	extra func(p *mgmProto.ProviderConfig, q url.Values)
+}
+
+var sshLogin = loginKind{title: "NetBird SSH", done: "ssh-tool finishes connecting."}
 
 // openURL hands a login page to the app (open_url event).
 func openURL(u string) { emit(map[string]any{"event": "open_url", "url": u}) }
@@ -348,16 +378,19 @@ func openURL(u string) { emit(map[string]any{"event": "open_url", "url": u}) }
 // pkceLogin runs the browser login (open shows the page) and exchanges the
 // code.
 func pkceLogin(ctx context.Context, p *mgmProto.ProviderConfig, open func(string)) (*tokenResponse, error) {
-	ln, redirect, err := callbackListener(p.GetRedirectURLs())
+	// One limit for the wait for the port and the login: the app waits as long.
+	ctx, cancel := context.WithTimeout(ctx, sshLoginTimeout)
+	defer cancel()
+	ln, redirect, err := waitCallbackListener(ctx, p.GetRedirectURLs())
 	if err != nil {
 		return nil, err
 	}
-	return pkceLoginOn(ctx, p, open, ln, redirect)
+	return pkceLoginOn(ctx, p, open, ln, redirect, sshLogin)
 }
 
 // pkceLoginOn is pkceLogin on a bound callback listener (closed when it
 // returns) and its redirect URL.
-func pkceLoginOn(ctx context.Context, p *mgmProto.ProviderConfig, open func(string), ln net.Listener, redirect string) (*tokenResponse, error) {
+func pkceLoginOn(ctx context.Context, p *mgmProto.ProviderConfig, open func(string), ln net.Listener, redirect string, kind loginKind) (*tokenResponse, error) {
 	verifier := randomString(48)
 	sum := sha256.Sum256([]byte(verifier))
 	state := randomString(24)
@@ -373,6 +406,9 @@ func pkceLoginOn(ctx context.Context, p *mgmProto.ProviderConfig, open func(stri
 	}
 	if p.GetAudience() != "" {
 		q.Set("audience", p.GetAudience())
+	}
+	if kind.extra != nil {
+		kind.extra(p, q)
 	}
 	authURL := p.GetAuthorizationEndpoint()
 	if strings.Contains(authURL, "?") {
@@ -404,7 +440,7 @@ func pkceLoginOn(ctx context.Context, p *mgmProto.ProviderConfig, open func(stri
 			default:
 				res.code = qs.Get("code")
 			}
-			writeLoginPage(w, res.err == nil)
+			writeLoginPage(w, res.err == nil, kind)
 			select {
 			case done <- res:
 			default:
@@ -425,7 +461,7 @@ func pkceLoginOn(ctx context.Context, p *mgmProto.ProviderConfig, open func(stri
 	var res result
 	select {
 	case <-wctx.Done():
-		return nil, errors.New("NetBird SSH login timed out (no answer from the browser)")
+		return nil, fmt.Errorf("%s login timed out (no answer from the browser)", kind.title)
 	case res = <-done:
 	}
 	if res.err != nil {
@@ -457,7 +493,7 @@ func handleSSHToken(client *embed.Client, id string) {
 // light). No external resources. After a success it tries to close itself;
 // browsers allow that only for tabs a script opened, so the text says to
 // close it.
-const loginPage = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%[1]s - NetBird SSH</title>
+const loginPage = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%[1]s - %[7]s</title>
 <style>
 :root{--bg:#11111b;--card:#1e1e2e;--line:#313244;--text:#cdd6f4;--muted:#a6adc8;--accent:%[2]s;--on:#1e1e2e;color-scheme:dark}
 @media (prefers-color-scheme: light){:root{--bg:#e6e9ef;--card:#eff1f5;--line:#ccd0da;--text:#4c4f69;--muted:#6c6f85;--accent:%[3]s;--on:#fff;color-scheme:light}}
@@ -470,11 +506,11 @@ h1{font-size:20px;margin:0;font-weight:800}
 .sub{margin:2px 0 0;color:var(--muted);font-size:14px}
 p.msg{margin:0;color:var(--muted)}
 </style></head><body><main>
-<div class="brand"><span class="mark" aria-hidden="true">%[4]s</span><div><h1>NetBird SSH</h1><p class="sub">%[1]s</p></div></div>
+<div class="brand"><span class="mark" aria-hidden="true">%[4]s</span><div><h1>%[7]s</h1><p class="sub">%[1]s</p></div></div>
 <p class="msg">%[5]s</p>
 </main>%[6]s</body></html>`
 
-func writeLoginPage(w http.ResponseWriter, ok bool) {
+func writeLoginPage(w http.ResponseWriter, ok bool, kind loginKind) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	title, dark, light := "Login failed", "#f38ba8", "#d20f39"
@@ -483,8 +519,8 @@ func writeLoginPage(w http.ResponseWriter, ok bool) {
 	if ok {
 		title, dark, light = "Logged in", "#a6e3a1", "#40a02b"
 		mark = `<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`
-		msg = "ssh-tool finishes connecting. This tab closes by itself in a moment; if it stays open, close it."
+		msg = kind.done + " This tab closes by itself in a moment; if it stays open, close it."
 		script = `<script>setTimeout(function(){window.close()},2500)</script>`
 	}
-	_, _ = fmt.Fprintf(w, loginPage, title, dark, light, mark, msg, script)
+	_, _ = fmt.Fprintf(w, loginPage, title, dark, light, mark, msg, script, kind.title)
 }
