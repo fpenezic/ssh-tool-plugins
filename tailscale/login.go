@@ -38,10 +38,11 @@ type signIn struct {
 	// doing; it ends the process.
 	expired func()
 
-	mu      sync.Mutex
-	renewal string // id of the login command under way, "" = none
-	expires int64  // last key expiry reported, unix seconds
-	told    bool   // expires was reported at all
+	mu       sync.Mutex
+	renewal  int   // number of the renewal under way, 0 = none
+	renewals int   // how many there were
+	expires  int64 // last key expiry reported, unix seconds
+	told     bool  // expires was reported at all
 }
 
 // up is tsnet's Up with the sign-in: it returns once the node runs.
@@ -152,7 +153,7 @@ func (s *signIn) watch(ctx context.Context) {
 			time.Sleep(time.Second)
 			continue
 		}
-		page, pageOf := "", ""
+		page, pageOf := "", 0
 		for {
 			n, err := w.Next()
 			if err != nil {
@@ -160,11 +161,11 @@ func (s *signIn) watch(ctx context.Context) {
 			}
 			// A renewal given up leaves its page valid, and the next one gets
 			// the same address: new is what this renewal has not shown.
-			if u, id := n.BrowseToURL, s.renewing(); u != nil && *u != "" && id != "" && (*u != page || id != pageOf) {
-				page, pageOf = *u, id
+			if u, r := n.BrowseToURL, s.renewing(); u != nil && *u != "" && r != 0 && (*u != page || r != pageOf) {
+				page, pageOf = *u, r
 				s.emit(map[string]any{"event": "open_url", "url": page})
 			}
-			if n.State != nil && *n.State == ipn.NeedsLogin && s.renewing() == "" {
+			if n.State != nil && *n.State == ipn.NeedsLogin && s.renewing() == 0 {
 				s.expired()
 			}
 		}
@@ -172,7 +173,7 @@ func (s *signIn) watch(ctx context.Context) {
 	}
 }
 
-func (s *signIn) renewing() string {
+func (s *signIn) renewing() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.renewal
@@ -208,12 +209,13 @@ func (s *signIn) keyExpiry(ctx context.Context) (int64, error) {
 // fatal, a failure leaves the node on its current key.
 func (s *signIn) renew(ctx context.Context, id string) {
 	s.mu.Lock()
-	if s.renewal != "" {
+	if s.renewal != 0 {
 		s.mu.Unlock()
 		s.emit(map[string]any{"event": "login", "id": id, "error": "a sign-in is already open in the browser"})
 		return
 	}
-	s.renewal = id
+	s.renewals++
+	s.renewal = s.renewals
 	s.mu.Unlock()
 	exp, err := s.renewKey(ctx)
 	if err != nil {
@@ -226,7 +228,7 @@ func (s *signIn) renew(ctx context.Context, id string) {
 		}
 	}
 	s.mu.Lock()
-	s.renewal = ""
+	s.renewal = 0
 	if err == nil {
 		s.expires = exp
 	}
