@@ -425,6 +425,7 @@ func pkceLoginOn(ctx context.Context, p *mgmProto.ProviderConfig, open func(stri
 	srv := &http.Server{
 		ReadHeaderTimeout: 10 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set(callbackHeader, "1")
 			qs := r.URL.Query()
 			var res result
 			switch {

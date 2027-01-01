@@ -122,6 +122,13 @@ func main() {
 	// sending everything to stderr, which the app forwards into its log.
 	log.SetOutput(os.Stderr)
 
+	if browser {
+		// tsnet falls back to these, and a machine with one set would join by
+		// it with nobody signing in.
+		for _, k := range []string{"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE"} {
+			_ = os.Unsetenv(k)
+		}
+	}
 	srv := &tsnet.Server{
 		Dir:       *stateDir,
 		Hostname:  *hostname,
