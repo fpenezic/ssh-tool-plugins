@@ -348,20 +348,20 @@ func (s *session) renew(ctx context.Context, id string) {
 	s.renewing, s.renewed = true, false
 	s.mu.Unlock()
 	at, err := s.extend(ctx)
+	// The answer goes out under the lock: check ends the process once it sees
+	// that the renewal is over, and must not be first.
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.renewing = false
-	ended := s.ended
-	if err == nil {
-		s.expires, s.renewed = at, true
-	}
-	s.mu.Unlock()
-	if err == nil && ended {
-		// Signed in, but the tunnel was over before: check stops it now.
-		emit(map[string]any{"event": "login", "expires": at})
-		err = errEndedBefore
-	}
 	if err != nil {
 		emit(map[string]any{"event": "login", "id": id, "error": err.Error()})
+		return
+	}
+	s.expires, s.renewed = at, true
+	if s.ended {
+		// Signed in, but the tunnel was over before: check stops it now.
+		emit(map[string]any{"event": "login", "expires": at})
+		emit(map[string]any{"event": "login", "id": id, "error": errEndedBefore.Error()})
 		return
 	}
 	emit(map[string]any{"event": "login", "id": id, "expires": at})
